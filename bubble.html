@@ -1,0 +1,604 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>비눗방울 놀이 ✨ — Soap Bubble Media Art</title>
+    <style>
+      :root { color-scheme: dark; }
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      html, body {
+        width: 100%; height: 100%; overflow: hidden;
+        background: #05060a;
+        font-family: ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+      }
+      #webcam {
+        position: absolute; width: 1px; height: 1px;
+        opacity: 0; pointer-events: none;
+      }
+      #scene { display: block; width: 100vw; height: 100vh; }
+      #overlay {
+        position: fixed; inset: 0;
+        display: flex; flex-direction: column;
+        align-items: center; justify-content: center;
+        gap: 16px; text-align: center; color: #eaf0ff;
+        background: radial-gradient(circle at 50% 40%, #12203f 0%, #05060a 70%);
+        z-index: 10; transition: opacity 0.6s ease; padding: 24px;
+      }
+      #overlay.hidden { opacity: 0; pointer-events: none; }
+      #overlay h1 {
+        font-size: clamp(22px, 4vw, 40px); font-weight: 700; letter-spacing: -0.02em;
+        background: linear-gradient(90deg, #ff8bd0, #8be9ff, #b5ff9e, #fff59e);
+        -webkit-background-clip: text; background-clip: text; color: transparent;
+      }
+      #overlay p { font-size: 15px; line-height: 1.6; color: #aab6d6; max-width: 480px; }
+      #overlay .status { font-size: 13px; color: #ff9eb0; min-height: 18px; max-width: 480px; line-height: 1.5; }
+      #overlay button {
+        margin-top: 8px; padding: 12px 28px; font-size: 16px; font-weight: 600;
+        color: #05060a; background: linear-gradient(90deg, #8be9ff, #b5ff9e);
+        border: none; border-radius: 999px; cursor: pointer;
+        transition: transform 0.15s ease, box-shadow 0.15s ease;
+        box-shadow: 0 8px 30px rgba(139, 233, 255, 0.35);
+      }
+      #overlay button:hover { transform: translateY(-2px); box-shadow: 0 12px 36px rgba(139, 233, 255, 0.5); }
+      #overlay button:disabled { opacity: 0.5; cursor: default; transform: none; }
+      #hud {
+        position: fixed; top: 12px; left: 12px; z-index: 5;
+        font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
+        font-size: 12px; line-height: 1.5; color: #cfe0ff;
+        background: rgba(8, 12, 24, 0.55); backdrop-filter: blur(6px);
+        border: 1px solid rgba(120, 160, 255, 0.18); border-radius: 10px;
+        padding: 10px 12px; pointer-events: none; white-space: pre; display: none;
+      }
+      #hud.visible { display: block; }
+      #hint {
+        position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 5;
+        font-size: 13px; color: #aab6d6; background: rgba(8, 12, 24, 0.5);
+        backdrop-filter: blur(6px); border-radius: 999px; padding: 8px 18px;
+        pointer-events: none; opacity: 0.85; white-space: nowrap;
+      }
+    </style>
+
+    <!-- three + MediaPipe loaded from CDN; no build step needed. -->
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://cdn.jsdelivr.net/npm/three@0.171.0/build/three.module.js",
+          "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <video id="webcam" playsinline muted autoplay></video>
+    <canvas id="scene"></canvas>
+
+    <div id="hud"></div>
+    <div id="hint">✌️ 동그라미 · 🤟 삼각형 · 4지 사각형 · 🖐️ 별 &nbsp;|&nbsp; 입을 오므려 "후~" 불기 &nbsp;|&nbsp; H: 디버그</div>
+
+    <div id="overlay">
+      <h1>비눗방울 놀이 ✨</h1>
+      <p>
+        웹캠 앞에서 <b>양손을 핀치</b>하면 비눗방울 틀이 생기고,
+        입을 오므려 <b>"후~"</b> 불면 무지개빛 비눗방울이 날아갑니다.<br />
+        손가락 개수로 모양이 바뀌어요: 2개 동그라미 · 3개 삼각형 · 4개 사각형 · 5개 별.
+      </p>
+      <button id="start-btn">시작하기 (카메라 허용)</button>
+      <div class="status" id="status"></div>
+    </div>
+
+    <script type="module">
+      import * as THREE from 'three';
+      import { FilesetResolver, HandLandmarker, FaceLandmarker } from '@mediapipe/tasks-vision';
+
+      // ============================================================== CONFIG ==
+      const MP_WASM = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm';
+      const HAND_MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+      const FACE_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+
+      // ============================================================== SHADERS ==
+      const NOISE_GLSL = `
+        vec3 mod289(vec3 x){return x-floor(x*(1.0/289.0))*289.0;}
+        vec4 mod289(vec4 x){return x-floor(x*(1.0/289.0))*289.0;}
+        vec4 permute(vec4 x){return mod289(((x*34.0)+1.0)*x);}
+        vec4 taylorInvSqrt(vec4 r){return 1.79284291400159-0.85373472095314*r;}
+        float snoise(vec3 v){
+          const vec2 C=vec2(1.0/6.0,1.0/3.0); const vec4 D=vec4(0.0,0.5,1.0,2.0);
+          vec3 i=floor(v+dot(v,C.yyy)); vec3 x0=v-i+dot(i,C.xxx);
+          vec3 g=step(x0.yzx,x0.xyz); vec3 l=1.0-g; vec3 i1=min(g.xyz,l.zxy); vec3 i2=max(g.xyz,l.zxy);
+          vec3 x1=x0-i1+C.xxx; vec3 x2=x0-i2+C.yyy; vec3 x3=x0-D.yyy;
+          i=mod289(i);
+          vec4 p=permute(permute(permute(i.z+vec4(0.0,i1.z,i2.z,1.0))+i.y+vec4(0.0,i1.y,i2.y,1.0))+i.x+vec4(0.0,i1.x,i2.x,1.0));
+          float n_=0.142857142857; vec3 ns=n_*D.wyz-D.xzx;
+          vec4 j=p-49.0*floor(p*ns.z*ns.z);
+          vec4 x_=floor(j*ns.z); vec4 y_=floor(j-7.0*x_);
+          vec4 x=x_*ns.x+ns.yyyy; vec4 y=y_*ns.x+ns.yyyy; vec4 h=1.0-abs(x)-abs(y);
+          vec4 b0=vec4(x.xy,y.xy); vec4 b1=vec4(x.zw,y.zw);
+          vec4 s0=floor(b0)*2.0+1.0; vec4 s1=floor(b1)*2.0+1.0; vec4 sh=-step(h,vec4(0.0));
+          vec4 a0=b0.xzyw+s0.xzyw*sh.xxyy; vec4 a1=b1.xzyw+s1.xzyw*sh.zzww;
+          vec3 p0=vec3(a0.xy,h.x); vec3 p1=vec3(a0.zw,h.y); vec3 p2=vec3(a1.xy,h.z); vec3 p3=vec3(a1.zw,h.w);
+          vec4 norm=taylorInvSqrt(vec4(dot(p0,p0),dot(p1,p1),dot(p2,p2),dot(p3,p3)));
+          p0*=norm.x; p1*=norm.y; p2*=norm.z; p3*=norm.w;
+          vec4 m=max(0.6-vec4(dot(x0,x0),dot(x1,x1),dot(x2,x2),dot(x3,x3)),0.0); m=m*m;
+          return 42.0*dot(m*m,vec4(dot(p0,x0),dot(p1,x1),dot(p2,x2),dot(p3,x3)));
+        }`;
+
+      const BUBBLE_VERT = `
+        uniform float uTime, uShapeId, uNoiseAmp, uNoiseFreq, uSpawn, uSeed;
+        varying vec3 vNormal, vView, vWorldPos; varying float vFilm;
+        float shapeRadius(float theta){
+          if(uShapeId<0.5) return 1.0;
+          if(uShapeId<2.5){ float n=(uShapeId<1.5)?3.0:4.0; float seg=6.28318530718/n; float a=mod(theta,seg)-seg*0.5; return cos(3.14159265/n)/cos(a); }
+          float spikes=abs(cos(2.5*theta)); return mix(0.4,1.0,pow(spikes,0.9));
+        }
+        vec3 surfacePos(vec3 dir){
+          float theta=atan(dir.y,dir.x); float pr=shapeRadius(theta);
+          float eq=pow(1.0-abs(dir.z),0.4); float sxy=mix(1.0,pr,eq);
+          vec3 shaped=vec3(dir.xy*sxy,dir.z);
+          vec3 np=dir*uNoiseFreq+vec3(uSeed*13.0);
+          float n=snoise(np+vec3(0.0,0.0,uTime*0.6));
+          float n2=snoise(np*2.3+vec3(uTime*0.9))*0.35;
+          float wob=n+n2; float amp=uNoiseAmp*(1.0+uSpawn*1.5);
+          return shaped*(1.0+wob*amp);
+        }
+        void main(){
+          vec3 dir=normalize(position); vec3 p=surfacePos(dir);
+          vec3 ref=abs(dir.y)<0.99?vec3(0.0,1.0,0.0):vec3(1.0,0.0,0.0);
+          vec3 t1=normalize(cross(dir,ref)); vec3 t2=cross(dir,t1); float e=0.02;
+          vec3 pa=surfacePos(normalize(dir+t1*e)); vec3 pb=surfacePos(normalize(dir+t2*e));
+          vec3 nrm=normalize(cross(pa-p,pb-p)); if(dot(nrm,dir)<0.0) nrm=-nrm;
+          vFilm=length(p)-1.0;
+          vec4 wp=modelMatrix*vec4(p,1.0); vWorldPos=wp.xyz;
+          vNormal=normalize(mat3(modelMatrix)*nrm); vView=normalize(cameraPosition-wp.xyz);
+          gl_Position=projectionMatrix*viewMatrix*wp;
+        }`;
+
+      const BUBBLE_FRAG = `
+        uniform float uTime, uOpacity, uFilmScale; uniform vec3 uLightDir;
+        varying vec3 vNormal, vView, vWorldPos; varying float vFilm;
+        // softer, pastel candy rainbow (washed toward white)
+        vec3 iridescence(float t){
+          vec3 c=0.5+0.5*cos(6.28318*(vec3(1.0,0.93,0.72)*t)+vec3(0.0,1.8,3.6));
+          return mix(c, vec3(1.0), 0.32);
+        }
+        void main(){
+          vec3 N=normalize(vNormal); vec3 V=normalize(vView); float ndv=clamp(dot(N,V),0.0,1.0);
+          float fres=pow(1.0-ndv,3.2);
+          float swirl=snoise(vWorldPos*2.0+vec3(0.0,0.0,uTime*0.25))*0.5;
+          float thickness=vFilm*uFilmScale+swirl;
+          float phase=thickness+(1.0-ndv)*1.4+uTime*0.05;
+          vec3 iri=iridescence(phase);
+          // big soft cartoon shine (upper-left) + tiny sparkle + crisp glossy specular
+          float hi=smoothstep(0.6,0.99,dot(N,normalize(vec3(-0.45,0.6,0.72))));
+          float sparkle=smoothstep(0.985,1.0,dot(N,normalize(vec3(0.5,-0.32,0.78))));
+          vec3 H=normalize(V+normalize(uLightDir)); float spec=pow(clamp(dot(N,H),0.0,1.0),120.0);
+          // soft pink candy rim
+          vec3 rimTint=mix(vec3(1.0,0.78,0.92), iri, 0.5);
+          vec3 color=iri*0.28 + rimTint*fres + vec3(hi)*0.8 + vec3(spec) + vec3(sparkle);
+          float alpha=(0.05+0.62*fres+hi*0.8+spec*0.7+sparkle)*uOpacity;
+          gl_FragColor=vec4(color,clamp(alpha,0.0,1.0));
+        }`;
+
+      // ============================================================== WEBCAM ==
+      async function startWebcam(video) {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error('이 브라우저는 카메라(getUserMedia)를 지원하지 않습니다.');
+        }
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+        });
+        video.srcObject = stream;
+        await video.play();
+        if (video.readyState < 2 || video.videoWidth === 0) {
+          await new Promise((resolve) => {
+            const onReady = () => { if (video.videoWidth > 0) { video.removeEventListener('loadeddata', onReady); resolve(); } };
+            video.addEventListener('loadeddata', onReady);
+          });
+        }
+        return video;
+      }
+
+      // ============================================================ TRACKERS ==
+      async function createHandTracker() {
+        const fileset = await FilesetResolver.forVisionTasks(MP_WASM);
+        const make = (delegate) => HandLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: HAND_MODEL, delegate },
+          runningMode: 'VIDEO', numHands: 2,
+          minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5,
+        });
+        let lm = await make('GPU').catch((e) => { console.warn('Hand GPU init failed, CPU fallback', e); return make('CPU'); });
+        return {
+          detect(video, ts) {
+            if (!lm) return { landmarks: [] };
+            const r = lm.detectForVideo(video, ts);
+            return { landmarks: r.landmarks ?? [] };
+          },
+        };
+      }
+
+      async function createFaceTracker() {
+        const fileset = await FilesetResolver.forVisionTasks(MP_WASM);
+        const make = (delegate) => FaceLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: FACE_MODEL, delegate },
+          runningMode: 'VIDEO', numFaces: 1, outputFaceBlendshapes: true,
+        });
+        let lm = await make('GPU').catch((e) => { console.warn('Face GPU init failed, CPU fallback', e); return make('CPU'); });
+        return {
+          detect(video, ts) {
+            const out = new Map();
+            if (!lm) return out;
+            const cats = lm.detectForVideo(video, ts).faceBlendshapes?.[0]?.categories;
+            if (cats) for (const c of cats) out.set(c.categoryName, c.score);
+            return out;
+          },
+        };
+      }
+
+      // ============================================================ GESTURES ==
+      const WRIST = 0, THUMB_TIP = 4, MIDDLE_MCP = 9, FINGER_TIPS = [8, 12, 16, 20];
+      const SHAPE_BY_COUNT = { 2: 'circle', 3: 'triangle', 4: 'square', 5: 'star' };
+      const dist2d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+      class Gestures {
+        constructor() {
+          this.blowScore = 0; this.blowing = false;
+          this._shapeHold = [{ count: 0, candidate: 0, frames: 0 }, { count: 0, candidate: 0, frames: 0 }];
+        }
+        update(handLandmarks, blendshapes) {
+          const hands = handLandmarks.map((lm, i) => this._analyzeHand(lm, i));
+          const pinching = hands.filter((h) => h.pinching);
+          let frame = null;
+          if (pinching.length >= 2) {
+            const [a, b] = pinching;
+            const center = { x: (a.point.x + b.point.x) / 2, y: (a.point.y + b.point.y) / 2 };
+            const span = dist2d(a.point, b.point);
+            frame = { active: true, twoHanded: true, shape: a.count >= b.count ? a.shape : b.shape,
+              count: Math.max(a.count, b.count), center, radius: Math.max(0.06, span * 0.5),
+              angle: Math.atan2(b.point.y - a.point.y, b.point.x - a.point.x) };
+          } else if (pinching.length === 1) {
+            const h = pinching[0];
+            frame = { active: true, twoHanded: false, shape: h.shape, count: h.count,
+              center: { ...h.point }, radius: Math.max(0.05, h.size * 1.1), angle: 0 };
+          }
+          this._updateBlow(blendshapes);
+          return { hands, frame, blowScore: this.blowScore, blowing: this.blowing };
+        }
+        _analyzeHand(lm, slot) {
+          const thumb = lm[THUMB_TIP];
+          const scale = Math.max(1e-4, dist2d(lm[WRIST], lm[MIDDLE_MCP]));
+          const gathered = [];
+          for (const ti of FINGER_TIPS) { const tip = lm[ti]; if (dist2d(thumb, tip) / scale < 0.55) gathered.push(tip); }
+          const rawCount = gathered.length >= 1 ? gathered.length + 1 : 0;
+          const count = this._stabilizeCount(slot, rawCount);
+          const pinching = count >= 2;
+          let point = { x: thumb.x, y: thumb.y };
+          if (gathered.length) {
+            let sx = thumb.x, sy = thumb.y; for (const g of gathered) { sx += g.x; sy += g.y; }
+            const n = gathered.length + 1; point = { x: sx / n, y: sy / n };
+          }
+          return { pinching, count, shape: SHAPE_BY_COUNT[count] ?? null, point, size: scale };
+        }
+        _stabilizeCount(slot, raw) {
+          const s = this._shapeHold[slot];
+          if (raw === s.candidate) s.frames++; else { s.candidate = raw; s.frames = 1; }
+          if (s.frames >= 3) s.count = s.candidate;
+          return s.count;
+        }
+        _updateBlow(blendshapes) {
+          const pucker = blendshapes.get('mouthPucker') ?? 0;
+          const funnel = blendshapes.get('mouthFunnel') ?? 0;
+          this.blowScore += ((pucker + funnel) - this.blowScore) * 0.4;
+          if (this.blowing) { if (this.blowScore < 0.32) this.blowing = false; }
+          else { if (this.blowScore > 0.5) this.blowing = true; }
+        }
+      }
+
+      // ============================================================== SCENE ==
+      const CAM_Z = 6, FOV = 50, BG_Z = -12;
+      function createScene(canvas, video) {
+        const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, premultipliedAlpha: false });
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        renderer.setClearColor(0x05060a, 1);
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(FOV, 1, 0.1, 100);
+        camera.position.set(0, 0, CAM_Z); camera.lookAt(0, 0, 0);
+        scene.add(new THREE.AmbientLight(0xffffff, 0.6));
+        const key = new THREE.DirectionalLight(0xffffff, 0.8); key.position.set(2, 3, 4); scene.add(key);
+
+        const videoTex = new THREE.VideoTexture(video); videoTex.colorSpace = THREE.SRGBColorSpace;
+        const bgMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1),
+          new THREE.MeshBasicMaterial({ map: videoTex, depthWrite: false, depthTest: false, toneMapped: false }));
+        bgMesh.scale.x = -1; bgMesh.position.z = BG_Z; bgMesh.renderOrder = -1; scene.add(bgMesh);
+
+        function halfExtentsAt(z) {
+          const dist = CAM_Z - z; const halfH = Math.tan(THREE.MathUtils.degToRad(FOV) / 2) * dist;
+          return { halfW: halfH * camera.aspect, halfH };
+        }
+        function screenToWorld(nx, ny, depth = 0, target = new THREE.Vector3()) {
+          const { halfW, halfH } = halfExtentsAt(depth);
+          return target.set((0.5 - nx) * 2 * halfW, (0.5 - ny) * 2 * halfH, depth);
+        }
+        function resize() {
+          const w = window.innerWidth, h = window.innerHeight;
+          camera.aspect = w / h; camera.updateProjectionMatrix(); renderer.setSize(w, h, false);
+          const { halfW, halfH } = halfExtentsAt(BG_Z);
+          const viewW = halfW * 2, viewH = halfH * 2;
+          const va = video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
+          let pw = viewW, ph = viewW / va; if (ph < viewH) { ph = viewH; pw = viewH * va; }
+          bgMesh.scale.set(-pw, ph, 1);
+        }
+        resize(); window.addEventListener('resize', resize);
+        return { renderer, scene, camera, screenToWorld };
+      }
+
+      // ============================================================ BUBBLES ==
+      const SHAPE_ID = { circle: 0, triangle: 1, square: 2, star: 3 };
+      const SHARED_GEOMETRY = new THREE.IcosahedronGeometry(1, 4);
+      // Cute face drawn once, shared by every bubble as a billboarded sprite.
+      function makeFaceTexture() {
+        const c = document.createElement('canvas'); c.width = c.height = 256;
+        const g = c.getContext('2d'); g.clearRect(0, 0, 256, 256);
+        g.fillStyle = 'rgba(255,140,175,0.5)'; // rosy cheeks
+        g.beginPath(); g.arc(82, 150, 15, 0, 7); g.fill();
+        g.beginPath(); g.arc(174, 150, 15, 0, 7); g.fill();
+        const eye = (ex) => {                   // eyes with a shine dot
+          g.fillStyle = '#23304a';
+          g.beginPath(); g.ellipse(ex, 120, 14, 18, 0, 0, 7); g.fill();
+          g.fillStyle = 'rgba(255,255,255,0.95)';
+          g.beginPath(); g.arc(ex - 5, 113, 5, 0, 7); g.fill();
+        };
+        eye(98); eye(158);
+        g.fillStyle = 'rgba(70,90,120,0.7)';    // tiny nose
+        g.beginPath(); g.arc(128, 142, 3.5, 0, 7); g.fill();
+        g.strokeStyle = '#23304a'; g.lineWidth = 6; g.lineCap = 'round'; // happy smile
+        g.beginPath(); g.arc(128, 150, 20, 0.15 * Math.PI, 0.85 * Math.PI); g.stroke();
+        const tex = new THREE.CanvasTexture(c);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        return tex;
+      }
+      const SHARED_FACE_TEX = makeFaceTexture();
+      function createBubbleMaterial() {
+        return new THREE.ShaderMaterial({
+          vertexShader: NOISE_GLSL + '\n' + BUBBLE_VERT,
+          fragmentShader: NOISE_GLSL + '\n' + BUBBLE_FRAG,
+          transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.NormalBlending,
+          uniforms: {
+            uTime: { value: 0 }, uShapeId: { value: 0 }, uNoiseAmp: { value: 0.1 }, uNoiseFreq: { value: 1.1 },
+            uSpawn: { value: 0 }, uSeed: { value: 0 }, uOpacity: { value: 1 }, uFilmScale: { value: 5.5 },
+            uLightDir: { value: new THREE.Vector3(0.4, 0.6, 1).normalize() },
+          },
+        });
+      }
+      class Bubble {
+        constructor(template) {
+          this.material = template.clone();
+          this.mesh = new THREE.Mesh(SHARED_GEOMETRY, this.material);
+          this.mesh.visible = false; this.alive = false;
+          this.velocity = new THREE.Vector3(); this.age = 0; this.life = 0;
+          this.state = 'idle'; this.baseScale = 1; this.swaySeed = 0;
+          // Camera-facing face sprite parented at the bubble centre: always upright
+          // and visible no matter how the bubble sways.
+          this.faceMat = new THREE.SpriteMaterial({ map: SHARED_FACE_TEX, transparent: true, depthTest: false, depthWrite: false });
+          this.face = new THREE.Sprite(this.faceMat);
+          this.face.scale.setScalar(1.45);
+          this.face.renderOrder = 10;
+          this.mesh.add(this.face);
+        }
+        spawn({ position, shapeId, size, velocity, life = 6 }) {
+          this.mesh.position.copy(position); this.baseScale = size;
+          this.mesh.scale.setScalar(size * 0.2); this.velocity.copy(velocity);
+          this.age = 0; this.life = life; this.alive = true; this.state = 'rise';
+          this.swaySeed = Math.random() * 100; this.mesh.visible = true;
+          const u = this.material.uniforms;
+          u.uShapeId.value = shapeId; u.uSeed.value = Math.random() * 10;
+          u.uSpawn.value = 1; u.uOpacity.value = 0; u.uNoiseAmp.value = 0.08 + Math.random() * 0.05;
+        }
+        pop() { if (this.state === 'rise') { this.state = 'pop'; this.age = 0; } }
+        update(dt) {
+          if (!this.alive) return false;
+          const u = this.material.uniforms; this.age += dt; u.uTime.value += dt;
+          u.uSpawn.value = Math.max(0, u.uSpawn.value - dt * 1.5);
+          if (this.state === 'rise') {
+            const t = u.uTime.value; this.velocity.y += dt * 0.15;
+            const swayX = Math.sin(t * 1.3 + this.swaySeed) * 0.25, swayY = Math.cos(t * 0.9 + this.swaySeed) * 0.12;
+            this.mesh.position.x += (this.velocity.x + swayX) * dt;
+            this.mesh.position.y += (this.velocity.y + swayY) * dt;
+            this.mesh.position.z += this.velocity.z * dt;
+            // gentle in-plane tilt sway only -> shape stays face-on and readable
+            this.mesh.rotation.z = Math.sin(t * 0.8 + this.swaySeed) * 0.16;
+            // pop-in with a springy overshoot (easeOutBack), then a gentle jelly pulse
+            const g = Math.min(1, this.age / 0.45);
+            const back = 1 + 2.70158 * Math.pow(g - 1, 3) + 1.70158 * Math.pow(g - 1, 2);
+            const pulse = 1 + Math.sin(t * 3.0 + this.swaySeed) * 0.05;
+            this.mesh.scale.setScalar(this.baseScale * back * pulse);
+            u.uOpacity.value = Math.min(1, this.age / 0.4);
+            if (this.mesh.position.z > 5.2 || this.age > this.life) this.pop();
+          } else if (this.state === 'pop') {
+            const k = this.age / 0.25;
+            this.mesh.scale.setScalar(this.baseScale * (1 + k * 0.7));
+            u.uOpacity.value = Math.max(0, 1 - k);
+            this.mesh.position.addScaledVector(this.velocity, dt);
+            if (k >= 1) { this.alive = false; this.state = 'idle'; this.mesh.visible = false; }
+          }
+          this.faceMat.opacity = u.uOpacity.value; // face fades in/out with the bubble
+          return this.alive;
+        }
+      }
+      const MAX_BUBBLES = 60, EMIT_INTERVAL = 0.14;
+      class BubbleManager {
+        constructor(scene, screenToWorld) {
+          this.scene = scene; this.screenToWorld = screenToWorld;
+          this.template = createBubbleMaterial(); this.pool = [];
+          this._emitTimer = 0; this._tmp = new THREE.Vector3(); this._tmp2 = new THREE.Vector3();
+        }
+        get count() { return this.pool.reduce((n, b) => n + (b.alive ? 1 : 0), 0); }
+        _acquire() {
+          for (const b of this.pool) if (!b.alive) return b;
+          if (this.pool.length < MAX_BUBBLES) { const b = new Bubble(this.template); this.scene.add(b.mesh); this.pool.push(b); return b; }
+          return null;
+        }
+        emit(frame, blowing, dt) {
+          if (!frame?.active || !blowing) { this._emitTimer = EMIT_INTERVAL; return; }
+          this._emitTimer += dt; if (this._emitTimer < EMIT_INTERVAL) return; this._emitTimer = 0;
+          const b = this._acquire(); if (!b) return;
+          const pos = this.screenToWorld(frame.center.x, frame.center.y, 0, this._tmp).clone();
+          const size = THREE.MathUtils.clamp(frame.radius * 2.6, 0.14, 0.7);
+          const velocity = new THREE.Vector3((Math.random() - 0.5) * 0.6, 0.3 + Math.random() * 0.3, 1.6 + Math.random() * 0.9);
+          b.spawn({ position: pos, shapeId: SHAPE_ID[frame.shape] ?? 0, size, velocity, life: 5 + Math.random() * 2 });
+        }
+        // Pop bubbles an OPEN hand touches, judged in screen space so it matches
+        // what the user sees. Pinching hands are making bubbles, so they don't pop.
+        popWithHands(handLandmarks, hands, camera) {
+          if (!handLandmarks?.length) return;
+          const TIPS = [4, 8, 12, 16, 20, 9]; // fingertips + palm
+          const pts = [];
+          for (let h = 0; h < handLandmarks.length; h++) {
+            if (hands[h]?.pinching) continue;
+            const lm = handLandmarks[h];
+            for (const i of TIPS)
+              pts.push(this.screenToWorld(lm[i].x, lm[i].y, 0, new THREE.Vector3()).project(camera));
+          }
+          if (!pts.length) return;
+          for (const b of this.pool) {
+            if (!b.alive || b.state !== 'rise' || b.age < 0.25) continue;
+            const c = this._tmp.copy(b.mesh.position).project(camera);
+            const edge = this._tmp2.copy(b.mesh.position);
+            edge.x += b.mesh.scale.x;
+            edge.project(camera);
+            const rNdc = Math.hypot(edge.x - c.x, edge.y - c.y) * 1.25;
+            for (const p of pts) {
+              if (Math.hypot(p.x - c.x, p.y - c.y) < rNdc) { b.pop(); break; }
+            }
+          }
+        }
+        update(dt) { for (const b of this.pool) b.update(dt); }
+      }
+
+      // ============================================================== FRAME ==
+      function ringPoints(shape) {
+        const pts = [];
+        if (shape === 'circle') { const n = 48; for (let i = 0; i < n; i++) { const a = (i / n) * Math.PI * 2; pts.push(new THREE.Vector3(Math.cos(a), Math.sin(a), 0)); } }
+        else if (shape === 'triangle' || shape === 'square') { const n = shape === 'triangle' ? 3 : 4; const off = Math.PI / 2; for (let i = 0; i < n; i++) { const a = off + (i / n) * Math.PI * 2; pts.push(new THREE.Vector3(Math.cos(a), Math.sin(a), 0)); } }
+        else if (shape === 'star') { const sp = 5, off = Math.PI / 2; for (let i = 0; i < sp * 2; i++) { const a = off + (i / (sp * 2)) * Math.PI * 2; const r = i % 2 === 0 ? 1 : 0.45; pts.push(new THREE.Vector3(Math.cos(a) * r, Math.sin(a) * r, 0)); } }
+        return pts;
+      }
+      class BubbleFrame {
+        constructor(scene, screenToWorld) {
+          this.screenToWorld = screenToWorld; this.group = new THREE.Group(); this.loops = {}; this._tmp = new THREE.Vector3();
+          for (const shape of ['circle', 'triangle', 'square', 'star']) {
+            const geo = new THREE.BufferGeometry().setFromPoints(ringPoints(shape));
+            const mat = new THREE.LineBasicMaterial({ color: 0x9fe8ff, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false });
+            const loop = new THREE.LineLoop(geo, mat); loop.visible = false; this.loops[shape] = loop; this.group.add(loop);
+          }
+          scene.add(this.group);
+        }
+        update(frame, time) {
+          const vis = frame?.active ? frame.shape : null;
+          for (const [shape, loop] of Object.entries(this.loops)) loop.visible = shape === vis;
+          if (!vis) return;
+          const loop = this.loops[vis];
+          this.screenToWorld(frame.center.x, frame.center.y, 0, this._tmp); loop.position.copy(this._tmp);
+          loop.scale.setScalar(THREE.MathUtils.clamp(frame.radius * 5.0, 0.28, 1.8));
+          loop.rotation.z = vis === 'circle' ? 0 : frame.angle;
+          loop.material.color.setHSL((time * 0.15) % 1, 0.8, 0.7);
+          loop.material.opacity = 0.7 + 0.25 * Math.sin(time * 4);
+        }
+      }
+
+      // =============================================================== HUD ==
+      class DebugHud {
+        constructor(el) {
+          this.el = el; this.visible = false; this._frames = 0; this._fps = 0; this._acc = 0;
+          window.addEventListener('keydown', (e) => { if (e.key === 'h' || e.key === 'H') this.toggle(); });
+        }
+        toggle() { this.visible = !this.visible; this.el.classList.toggle('visible', this.visible); }
+        tick(dt) { this._frames++; this._acc += dt; if (this._acc >= 0.5) { this._fps = Math.round(this._frames / this._acc); this._frames = 0; this._acc = 0; } }
+        render({ hands, frame, blowScore, blowing, bubbles }) {
+          if (!this.visible) return;
+          const hl = hands.map((h, i) => `  hand${i}: ${h.pinching ? `pinch ${h.count} → ${h.shape}` : 'open'}`).join('\n');
+          this.el.textContent = [
+            `fps      : ${this._fps}`, `hands    : ${hands.length}`, hl || '  (none)',
+            `frame    : ${frame?.active ? `${frame.shape} (${frame.twoHanded ? '2-hand' : '1-hand'})` : '—'}`,
+            `blowScore: ${blowScore.toFixed(2)} ${blowing ? '🌬️ BLOW' : ''}`, `bubbles  : ${bubbles}`,
+          ].join('\n');
+        }
+      }
+
+      // ============================================================== BOOT ==
+      const video = document.getElementById('webcam');
+      const canvas = document.getElementById('scene');
+      const overlay = document.getElementById('overlay');
+      const statusEl = document.getElementById('status');
+      const startBtn = document.getElementById('start-btn');
+      const hud = new DebugHud(document.getElementById('hud'));
+      const setStatus = (m) => { statusEl.textContent = m; };
+
+      function cameraErrorMessage(err) {
+        switch (err?.name) {
+          case 'NotFoundError':
+          case 'DevicesNotFoundError':
+            return '카메라를 찾을 수 없습니다. 웹캠이 연결되어 있는지 확인하세요. (외장 웹캠이라면 USB 연결 확인)';
+          case 'NotAllowedError':
+          case 'PermissionDeniedError':
+            return '카메라 권한이 거부되었습니다. 주소창의 카메라 아이콘에서 "허용"으로 바꾼 뒤 다시 시도하세요.';
+          case 'NotReadableError':
+            return '카메라를 다른 앱(Zoom, Teams 등)이 사용 중일 수 있습니다. 해당 앱을 닫고 다시 시도하세요.';
+          default:
+            return err?.message ?? '카메라 시작에 실패했습니다.';
+        }
+      }
+
+      async function boot() {
+        startBtn.disabled = true;
+        try {
+          if (!window.isSecureContext) {
+            setStatus('⚠️ 보안 컨텍스트가 아닙니다. localhost 또는 https로 열어야 카메라를 쓸 수 있어요.');
+          }
+          setStatus('카메라를 켜는 중…');
+          await startWebcam(video);
+          setStatus('AI 모델을 불러오는 중… (처음엔 시간이 걸릴 수 있어요)');
+          const [handTracker, faceTracker] = await Promise.all([createHandTracker(), createFaceTracker()]);
+          const { renderer, scene, camera, screenToWorld } = createScene(canvas, video);
+          const gestures = new Gestures();
+          const bubbleFrame = new BubbleFrame(scene, screenToWorld);
+          const bubbles = new BubbleManager(scene, screenToWorld);
+          overlay.classList.add('hidden');
+          runLoop({ renderer, scene, camera, handTracker, faceTracker, gestures, bubbleFrame, bubbles });
+        } catch (err) {
+          console.error(err);
+          setStatus('⚠️ ' + cameraErrorMessage(err));
+          startBtn.disabled = false;
+        }
+      }
+
+      function runLoop(ctx) {
+        const { renderer, scene, camera, handTracker, faceTracker, gestures, bubbleFrame, bubbles } = ctx;
+        let last = performance.now(), frameCount = 0, lastBlend = new Map();
+        function frame(now) {
+          requestAnimationFrame(frame);
+          const dt = Math.min(0.05, (now - last) / 1000); last = now;
+          const timeSec = now / 1000;
+          let handLandmarks = [];
+          if (video.readyState >= 2) {
+            const ts = now;
+            handLandmarks = handTracker.detect(video, ts).landmarks;
+            if (frameCount % 2 === 0) lastBlend = faceTracker.detect(video, ts);
+          }
+          frameCount++;
+          const state = gestures.update(handLandmarks, lastBlend);
+          bubbleFrame.update(state.frame, timeSec);
+          bubbles.emit(state.frame, state.blowing, dt);
+          bubbles.popWithHands(handLandmarks, state.hands, camera);
+          bubbles.update(dt);
+          hud.tick(dt);
+          hud.render({ hands: state.hands, frame: state.frame, blowScore: state.blowScore, blowing: state.blowing, bubbles: bubbles.count });
+          renderer.render(scene, camera);
+        }
+        requestAnimationFrame(frame);
+      }
+
+      startBtn.addEventListener('click', boot);
+    </script>
+  </body>
+</html>
